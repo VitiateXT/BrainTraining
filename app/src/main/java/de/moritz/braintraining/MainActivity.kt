@@ -2,8 +2,10 @@ package de.moritz.braintraining
 
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -32,6 +34,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -39,6 +42,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -48,14 +52,18 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import de.moritz.braintraining.game.BrainColor
+import de.moritz.braintraining.game.CalculationOperation
+import de.moritz.braintraining.game.CalculationTask
 import de.moritz.braintraining.game.ColorChallenge
 import de.moritz.braintraining.game.generateCalculationTask
 import de.moritz.braintraining.game.generateColorChallenge
 import de.moritz.braintraining.game.generateRememberingSequence
 import de.moritz.braintraining.ui.BrainTrainingTheme
+import de.moritz.braintraining.ui.brainPalette
 import kotlinx.coroutines.delay
 import kotlin.math.max
 
@@ -105,12 +113,73 @@ private enum class AppScreen {
 }
 
 /**
+ * Result message shown after a round.
+ *
+ * The tone is carried alongside the text so the feedback card never has to infer success by
+ * inspecting the wording.
+ *
+ * @property message The text shown to the player.
+ * @property positive Whether the round was answered correctly.
+ */
+internal data class RoundFeedback(val message: String, val positive: Boolean)
+
+/** Saver that keeps round feedback across configuration changes and process death. */
+internal val RoundFeedbackSaver = listSaver<RoundFeedback?, Any>(
+    save = { feedback -> feedback?.let { listOf(it.message, it.positive) } ?: emptyList() },
+    restore = { stored ->
+        stored.takeIf { it.isNotEmpty() }
+            ?.let { RoundFeedback(message = it[0] as String, positive = it[1] as Boolean) }
+    }
+)
+
+/** Saver for the active calculator task, so a rebuilt screen keeps the task on screen. */
+internal val CalculationTaskSaver = listSaver<CalculationTask, Any>(
+    save = { listOf(it.leftOperand, it.rightOperand, it.operation.name, it.answer) },
+    restore = {
+        CalculationTask(
+            leftOperand = it[0] as Int,
+            rightOperand = it[1] as Int,
+            operation = CalculationOperation.valueOf(it[2] as String),
+            answer = it[3] as Int
+        )
+    }
+)
+
+/** Saver for the digits of a remembering round, so the answer is graded against what was shown. */
+internal val SequenceSaver = listSaver<List<Int>, Int>(
+    save = { it.toList() },
+    restore = { it.toList() }
+)
+
+/** Saver for the active colour challenge, so the prompt survives a rebuilt screen. */
+internal val ColorChallengeSaver = listSaver<ColorChallenge, String>(
+    save = { listOf(it.promptName.name, it.inkColor.name) + it.options.map(BrainColor::name) },
+    restore = {
+        ColorChallenge(
+            promptName = BrainColor.valueOf(it[0]),
+            inkColor = BrainColor.valueOf(it[1]),
+            options = it.drop(2).map(BrainColor::valueOf)
+        )
+    }
+)
+
+/**
  * Renders the root app shell and switches between the home screen and active mode.
  */
 @Composable
 private fun BrainTrainingApp() {
     var currentScreen by rememberSaveable { mutableStateOf(AppScreen.HOME) }
     var currentMode by rememberSaveable { mutableStateOf<TrainingMode?>(null) }
+
+    // Navigation lives in local state, so the system back gesture has to be routed here explicitly.
+    // Without this it leaves the app instead of returning to the screen the in-app Back button does.
+    BackHandler(enabled = currentMode != null || currentScreen != AppScreen.HOME) {
+        if (currentMode != null) {
+            currentMode = null
+        } else {
+            currentScreen = AppScreen.HOME
+        }
+    }
 
     Surface(color = MaterialTheme.colorScheme.background) {
         // Active training modes take precedence so users can return from a mode directly to home.
@@ -142,14 +211,20 @@ private fun HomeScreen(onOpenMode: (TrainingMode) -> Unit, onOpenAbout: () -> Un
         topBar = {
             TopAppBar(
                 title = {
-                    Column {
-                        Text(text = "BrainTraining", fontWeight = FontWeight.Bold)
-                        Text(
-                            text = "Three focused mini-games inspired by brainjogging.",
-                            style = MaterialTheme.typography.bodySmall
-                        )
-                    }
+                    // TopAppBar has a fixed height, so anything that wraps here is sheared off at
+                    // larger font scales. The subtitle lives in the scrolling content instead.
+                    Text(
+                        text = "BrainTraining",
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.surface,
+                    titleContentColor = MaterialTheme.colorScheme.onSurface,
+                    actionIconContentColor = MaterialTheme.colorScheme.primary
+                ),
                 actions = {
                     TextButton(onClick = onOpenAbout) {
                         Text(text = "About")
@@ -167,6 +242,7 @@ private fun HomeScreen(onOpenMode: (TrainingMode) -> Unit, onOpenAbout: () -> Un
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
+            ScreenSubtitle(text = "Three focused mini-games inspired by brainjogging.")
             IntroCard()
             TrainingMode.entries.forEachIndexed { index, mode ->
                 ModeCard(
@@ -213,8 +289,13 @@ private fun AboutScreen(onBack: () -> Unit) {
 /** Shows the top-level marketing copy for the app. */
 @Composable
 private fun IntroCard() {
+    val palette = brainPalette
+
     Card(
-        colors = CardDefaults.cardColors(containerColor = Color(0xFFFFFBF5)),
+        colors = CardDefaults.cardColors(
+            containerColor = palette.heroContainer,
+            contentColor = palette.onHeroContainer
+        ),
         elevation = CardDefaults.cardElevation(defaultElevation = 3.dp),
         shape = RoundedCornerShape(28.dp)
     ) {
@@ -244,9 +325,14 @@ private fun IntroCard() {
  */
 @Composable
 private fun ModeCard(mode: TrainingMode, accent: Color, onOpen: () -> Unit) {
+    val palette = brainPalette
+
     Card(
         shape = RoundedCornerShape(28.dp),
-        colors = CardDefaults.cardColors(containerColor = Color.White.copy(alpha = 0.92f))
+        colors = CardDefaults.cardColors(
+            containerColor = palette.cardContainer,
+            contentColor = palette.onCardContainer
+        )
     ) {
         Column(
             modifier = Modifier.padding(20.dp),
@@ -263,7 +349,11 @@ private fun ModeCard(mode: TrainingMode, accent: Color, onOpen: () -> Unit) {
                         style = MaterialTheme.typography.titleLarge,
                         fontWeight = FontWeight.SemiBold
                     )
-                    Text(text = mode.description, style = MaterialTheme.typography.bodyMedium)
+                    Text(
+                        text = mode.description,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = palette.onCardContainerVariant
+                    )
                 }
                 Box(
                     modifier = Modifier
@@ -273,7 +363,10 @@ private fun ModeCard(mode: TrainingMode, accent: Color, onOpen: () -> Unit) {
             }
             Button(
                 onClick = onOpen,
-                colors = ButtonDefaults.buttonColors(containerColor = accent)
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = accent,
+                    contentColor = palette.onModeAccent
+                )
             ) {
                 Text(text = "Start")
             }
@@ -303,11 +396,15 @@ private fun ModeHost(mode: TrainingMode, onBack: () -> Unit) {
  */
 @Composable
 private fun CalculatorModeScreen(onBack: () -> Unit) {
-    var task by remember { mutableStateOf(generateCalculationTask()) }
+    var task by rememberSaveable(stateSaver = CalculationTaskSaver) {
+        mutableStateOf(generateCalculationTask())
+    }
     var answerText by rememberSaveable { mutableStateOf("") }
     var score by rememberSaveable { mutableIntStateOf(0) }
     var streak by rememberSaveable { mutableIntStateOf(0) }
-    var feedback by remember { mutableStateOf<String?>(null) }
+    var feedback by rememberSaveable(stateSaver = RoundFeedbackSaver) {
+        mutableStateOf<RoundFeedback?>(null)
+    }
 
     ModeScaffold(
         title = TrainingMode.CALCULATOR.title,
@@ -336,7 +433,7 @@ private fun CalculatorModeScreen(onBack: () -> Unit) {
                 // Guard against empty or malformed input before scoring the round.
                 val enteredAnswer = answerText.toIntOrNull()
                 if (enteredAnswer == null) {
-                    feedback = "Enter a valid number before checking."
+                    feedback = RoundFeedback("Enter a valid number before checking.", positive = false)
                     return@Button
                 }
 
@@ -344,11 +441,11 @@ private fun CalculatorModeScreen(onBack: () -> Unit) {
                 if (enteredAnswer == task.answer) {
                     score += 1
                     streak += 1
-                    feedback = "Correct. ${task.prompt} = ${task.answer}."
+                    feedback = RoundFeedback("Correct. ${task.prompt} = ${task.answer}.", positive = true)
                 } else {
                     score = max(0, score - 1)
                     streak = 0
-                    feedback = "Not quite. ${task.prompt} = ${task.answer}."
+                    feedback = RoundFeedback("Not quite. ${task.prompt} = ${task.answer}.", positive = false)
                 }
 
                 answerText = ""
@@ -358,9 +455,7 @@ private fun CalculatorModeScreen(onBack: () -> Unit) {
         ) {
             Text("Check answer")
         }
-        feedback?.let {
-            FeedbackCard(message = it, positive = it.startsWith("Correct"))
-        }
+        feedback?.let { FeedbackCard(feedback = it) }
     }
 }
 
@@ -371,14 +466,20 @@ private fun CalculatorModeScreen(onBack: () -> Unit) {
  */
 @Composable
 private fun RememberingModeScreen(onBack: () -> Unit) {
-    var sequence by remember { mutableStateOf(generateRememberingSequence()) }
+    // The sequence must be saved alongside the phase, otherwise a rebuilt screen would grade the
+    // player against digits that were never shown.
+    var sequence by rememberSaveable(stateSaver = SequenceSaver) {
+        mutableStateOf(generateRememberingSequence())
+    }
     var shownNumber by remember { mutableStateOf<Int?>(null) }
     var answerText by rememberSaveable { mutableStateOf("") }
     var score by rememberSaveable { mutableIntStateOf(0) }
     var streak by rememberSaveable { mutableIntStateOf(0) }
     var phase by rememberSaveable { mutableStateOf(RememberingPhase.IDLE) }
     var roundId by rememberSaveable { mutableIntStateOf(0) }
-    var feedback by remember { mutableStateOf<String?>(null) }
+    var feedback by rememberSaveable(stateSaver = RoundFeedbackSaver) {
+        mutableStateOf<RoundFeedback?>(null)
+    }
 
     // Re-run the flashing sequence whenever a new round is started.
     LaunchedEffect(roundId) {
@@ -444,16 +545,25 @@ private fun RememberingModeScreen(onBack: () -> Unit) {
             )
             Button(
                 onClick = {
+                    // Match calculator mode: an empty field is a prompt to type, not a wrong answer.
+                    if (answerText.isEmpty()) {
+                        feedback = RoundFeedback(
+                            message = "Enter the sequence before submitting.",
+                            positive = false
+                        )
+                        return@Button
+                    }
+
                     // Compare the raw digit string so ordering must match exactly.
                     val expected = sequence.joinToString(separator = "")
                     if (answerText == expected) {
                         score += 1
                         streak += 1
-                        feedback = "Correct. The sequence was $expected."
+                        feedback = RoundFeedback("Correct. The sequence was $expected.", positive = true)
                     } else {
                         score = max(0, score - 1)
                         streak = 0
-                        feedback = "Incorrect. The sequence was $expected."
+                        feedback = RoundFeedback("Incorrect. The sequence was $expected.", positive = false)
                     }
                     answerText = ""
                     phase = RememberingPhase.IDLE
@@ -471,9 +581,7 @@ private fun RememberingModeScreen(onBack: () -> Unit) {
             )
         }
 
-        feedback?.let {
-            FeedbackCard(message = it, positive = it.startsWith("Correct"))
-        }
+        feedback?.let { FeedbackCard(feedback = it) }
     }
 }
 
@@ -484,10 +592,14 @@ private fun RememberingModeScreen(onBack: () -> Unit) {
  */
 @Composable
 private fun ColourModeScreen(onBack: () -> Unit) {
-    var challenge by remember { mutableStateOf(generateColorChallenge()) }
+    var challenge by rememberSaveable(stateSaver = ColorChallengeSaver) {
+        mutableStateOf(generateColorChallenge())
+    }
     var score by rememberSaveable { mutableIntStateOf(0) }
     var streak by rememberSaveable { mutableIntStateOf(0) }
-    var feedback by remember { mutableStateOf<String?>(null) }
+    var feedback by rememberSaveable(stateSaver = RoundFeedbackSaver) {
+        mutableStateOf<RoundFeedback?>(null)
+    }
 
     ModeScaffold(
         title = TrainingMode.COLOUR.title,
@@ -500,21 +612,20 @@ private fun ColourModeScreen(onBack: () -> Unit) {
             options = challenge.options,
             onSelect = { selectedColor ->
                 // Score using the ink colour rather than the displayed word itself.
+                val inkLabel = challenge.correctAnswer.label
                 if (selectedColor == challenge.correctAnswer) {
                     score += 1
                     streak += 1
-                    feedback = "Correct. The ink colour was ${challenge.correctAnswer.label}."
+                    feedback = RoundFeedback("Correct. The ink colour was $inkLabel.", positive = true)
                 } else {
                     score = max(0, score - 1)
                     streak = 0
-                    feedback = "Incorrect. The ink colour was ${challenge.correctAnswer.label}."
+                    feedback = RoundFeedback("Incorrect. The ink colour was $inkLabel.", positive = false)
                 }
                 challenge = generateColorChallenge()
             }
         )
-        feedback?.let {
-            FeedbackCard(message = it, positive = it.startsWith("Correct"))
-        }
+        feedback?.let { FeedbackCard(feedback = it) }
     }
 }
 
@@ -540,11 +651,19 @@ private fun ModeScaffold(
         topBar = {
             TopAppBar(
                 title = {
-                    Column {
-                        Text(text = title, fontWeight = FontWeight.Bold)
-                        Text(text = subtitle, style = MaterialTheme.typography.bodySmall)
-                    }
+                    // Kept to one line for the same reason as the home screen: the bar cannot grow.
+                    Text(
+                        text = title,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.surface,
+                    titleContentColor = MaterialTheme.colorScheme.onSurface,
+                    navigationIconContentColor = MaterialTheme.colorScheme.primary
+                ),
                 navigationIcon = {
                     TextButton(onClick = onBack) {
                         Text("Back")
@@ -560,10 +679,26 @@ private fun ModeScaffold(
                 .padding(innerPadding)
                 .padding(horizontal = 20.dp, vertical = 16.dp)
                 .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
-            content = content
-        )
+            verticalArrangement = Arrangement.spacedBy(16.dp)
+        ) {
+            ScreenSubtitle(text = subtitle)
+            content()
+        }
     }
+}
+
+/**
+ * Displays the supporting line of a screen below the app bar.
+ *
+ * @param text The supporting copy for the current screen.
+ */
+@Composable
+private fun ScreenSubtitle(text: String) {
+    Text(
+        text = text,
+        style = MaterialTheme.typography.bodyMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant
+    )
 }
 
 /**
@@ -575,9 +710,14 @@ private fun ModeScaffold(
  */
 @Composable
 private fun ScoreBoard(score: Int, streak: Int, highlight: String) {
+    val palette = brainPalette
+
     Card(
         shape = RoundedCornerShape(26.dp),
-        colors = CardDefaults.cardColors(containerColor = Color.White.copy(alpha = 0.92f))
+        colors = CardDefaults.cardColors(
+            containerColor = palette.cardContainer,
+            contentColor = palette.onCardContainer
+        )
     ) {
         Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(
@@ -587,8 +727,12 @@ private fun ScoreBoard(score: Int, streak: Int, highlight: String) {
                 StatColumn(label = "Score", value = score.toString())
                 StatColumn(label = "Streak", value = streak.toString())
             }
-            HorizontalDivider()
-            Text(text = highlight, style = MaterialTheme.typography.bodyMedium)
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            Text(
+                text = highlight,
+                style = MaterialTheme.typography.bodyMedium,
+                color = palette.onCardContainerVariant
+            )
         }
     }
 }
@@ -620,9 +764,14 @@ private fun StatColumn(label: String, value: String) {
  */
 @Composable
 private fun PromptCard(badge: String, title: String, supportingText: String) {
+    val palette = brainPalette
+
     Card(
         shape = RoundedCornerShape(28.dp),
-        colors = CardDefaults.cardColors(containerColor = Color(0xFFFCF2E2))
+        colors = CardDefaults.cardColors(
+            containerColor = palette.promptContainer,
+            contentColor = palette.onPromptContainer
+        )
     ) {
         Column(
             modifier = Modifier.padding(20.dp),
@@ -652,9 +801,15 @@ private fun PromptCard(badge: String, title: String, supportingText: String) {
  */
 @Composable
 private fun ColourPromptCard(challenge: ColorChallenge) {
+    val palette = brainPalette
+
+    // Colour mode always runs on a dark stage so the vivid ink colours stay legible in both themes.
     Card(
         shape = RoundedCornerShape(28.dp),
-        colors = CardDefaults.cardColors(containerColor = Color(0xFFFCF2E2))
+        colors = CardDefaults.cardColors(
+            containerColor = palette.stroopStage,
+            contentColor = palette.onStroopStage
+        )
     ) {
         Column(
             modifier = Modifier.padding(20.dp),
@@ -668,7 +823,7 @@ private fun ColourPromptCard(challenge: ColorChallenge) {
             )
             Text(
                 text = challenge.promptName.label,
-                color = challenge.inkColor.toComposeColor(),
+                color = palette.ink(challenge.inkColor),
                 fontSize = 48.sp,
                 fontWeight = FontWeight.Bold
             )
@@ -684,6 +839,7 @@ private fun ColourPromptCard(challenge: ColorChallenge) {
  */
 @Composable
 private fun ColourOptionGrid(options: List<BrainColor>, onSelect: (BrainColor) -> Unit) {
+    val palette = brainPalette
     val rows = options.chunked(2)
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         rows.forEach { row ->
@@ -696,9 +852,11 @@ private fun ColourOptionGrid(options: List<BrainColor>, onSelect: (BrainColor) -
                         onClick = { onSelect(option) },
                         modifier = Modifier.weight(1f).height(64.dp),
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = option.toComposeColor(),
-                            contentColor = option.contentColor()
+                            containerColor = palette.ink(option),
+                            contentColor = palette.onStroopInk
                         ),
+                        // A vivid fill can sit close to the card behind it, so outline the control.
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                         shape = RoundedCornerShape(20.dp)
                     ) {
                         Text(text = option.label, fontWeight = FontWeight.SemiBold)
@@ -712,19 +870,22 @@ private fun ColourOptionGrid(options: List<BrainColor>, onSelect: (BrainColor) -
 /**
  * Displays round feedback after a correct or incorrect answer.
  *
- * @param message The feedback text shown to the player.
- * @param positive Whether the feedback represents a successful action.
+ * @param feedback The result message and tone to render.
  */
 @Composable
-private fun FeedbackCard(message: String, positive: Boolean) {
+private fun FeedbackCard(feedback: RoundFeedback) {
+    val palette = brainPalette
+    val positive = feedback.positive
+
     Card(
         shape = RoundedCornerShape(24.dp),
         colors = CardDefaults.cardColors(
-            containerColor = if (positive) Color(0xFFDDF6E8) else Color(0xFFFDE4E2)
+            containerColor = if (positive) palette.successContainer else palette.failureContainer,
+            contentColor = if (positive) palette.onSuccessContainer else palette.onFailureContainer
         )
     ) {
         Text(
-            text = message,
+            text = feedback.message,
             modifier = Modifier.padding(18.dp),
             style = MaterialTheme.typography.bodyLarge
         )
@@ -739,9 +900,14 @@ private fun FeedbackCard(message: String, positive: Boolean) {
  */
 @Composable
 private fun InfoCard(title: String, body: String) {
+    val palette = brainPalette
+
     Card(
         shape = RoundedCornerShape(24.dp),
-        colors = CardDefaults.cardColors(containerColor = Color.White.copy(alpha = 0.92f))
+        colors = CardDefaults.cardColors(
+            containerColor = palette.cardContainer,
+            contentColor = palette.onCardContainer
+        )
     ) {
         Column(
             modifier = Modifier.padding(20.dp),
@@ -757,16 +923,16 @@ private fun InfoCard(title: String, body: String) {
     }
 }
 
+@Composable
 /**
  * Returns the accent colour used for a home-screen mode card.
  *
  * @param index The index of the mode card in the home list.
- * @return The accent colour for that mode card.
+ * @return The accent colour for that mode card in the active theme.
  */
-private fun modeAccent(index: Int): Color = when (index) {
-    0 -> Color(0xFF115E59)
-    1 -> Color(0xFFF97316)
-    else -> Color(0xFF7C3AED)
+private fun modeAccent(index: Int): Color {
+    val accents = brainPalette.modeAccents
+    return accents[index % accents.size]
 }
 
 @Composable
@@ -776,30 +942,6 @@ private fun modeAccent(index: Int): Color = when (index) {
  * @return A soft gradient brush for screen backgrounds.
  */
 private fun rememberBackgroundBrush(): Brush = Brush.verticalGradient(
-    colors = listOf(Color(0xFFF8F3EA), Color(0xFFF0F9FF), Color(0xFFFFF7ED))
+    colors = brainPalette.backgroundGradient
 )
-
-/**
- * Maps a domain colour to a Compose display colour.
- *
- * @return The Compose [Color] used for rendering the current domain colour.
- */
-private fun BrainColor.toComposeColor(): Color = when (this) {
-    BrainColor.RED -> Color(0xFFDC2626)
-    BrainColor.BLUE -> Color(0xFF2563EB)
-    BrainColor.GREEN -> Color(0xFF16A34A)
-    BrainColor.YELLOW -> Color(0xFFFACC15)
-    BrainColor.ORANGE -> Color(0xFFEA580C)
-    BrainColor.PURPLE -> Color(0xFF7C3AED)
-}
-
-/**
- * Returns a readable text colour for a coloured button background.
- *
- * @return The content colour that keeps the label legible.
- */
-private fun BrainColor.contentColor(): Color = when (this) {
-    BrainColor.YELLOW -> Color(0xFF111827)
-    else -> Color.White
-}
 
