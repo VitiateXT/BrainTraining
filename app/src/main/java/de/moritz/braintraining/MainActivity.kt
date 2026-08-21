@@ -5,6 +5,8 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -15,6 +17,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
@@ -48,6 +51,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -106,6 +110,21 @@ private enum class RememberingPhase {
     SHOWING,
     INPUT
 }
+
+/** Pause before the first digit of a remembering round appears. */
+private const val START_DELAY_MS = 500L
+
+/** How long a digit takes to fade in. */
+private const val DIGIT_FADE_IN_MS = 350
+
+/** How long a digit stays fully visible. */
+private const val DIGIT_HOLD_MS = 550L
+
+/** How long a digit takes to fade out. */
+private const val DIGIT_FADE_OUT_MS = 350
+
+/** Blank pause between one digit fading out and the next fading in. */
+private const val DIGIT_GAP_MS = 150L
 
 private enum class AppScreen {
     HOME,
@@ -472,6 +491,7 @@ private fun RememberingModeScreen(onBack: () -> Unit) {
         mutableStateOf(generateRememberingSequence())
     }
     var shownNumber by remember { mutableStateOf<Int?>(null) }
+    val digitAlpha = remember { Animatable(0f) }
     var answerText by rememberSaveable { mutableStateOf("") }
     var score by rememberSaveable { mutableIntStateOf(0) }
     var streak by rememberSaveable { mutableIntStateOf(0) }
@@ -481,21 +501,24 @@ private fun RememberingModeScreen(onBack: () -> Unit) {
         mutableStateOf<RoundFeedback?>(null)
     }
 
-    // Re-run the flashing sequence whenever a new round is started.
+    // Re-run the reveal whenever a new round is started.
     LaunchedEffect(roundId) {
         if (phase != RememberingPhase.SHOWING) {
             return@LaunchedEffect
         }
 
-        shownNumber = null
-        delay(300)
-        // Alternate visibility and pause timing so the player sees one digit at a time.
+        digitAlpha.snapTo(0f)
+        delay(START_DELAY_MS)
         sequence.forEach { number ->
+            // The digit stays set for the whole step and only its opacity changes, so the prompt
+            // never falls back to other text while one digit hands over to the next.
             shownNumber = number
-            delay(650)
-            shownNumber = null
-            delay(250)
+            digitAlpha.animateTo(1f, tween(DIGIT_FADE_IN_MS))
+            delay(DIGIT_HOLD_MS)
+            digitAlpha.animateTo(0f, tween(DIGIT_FADE_OUT_MS))
+            delay(DIGIT_GAP_MS)
         }
+        shownNumber = null
         phase = RememberingPhase.INPUT
     }
 
@@ -511,8 +534,22 @@ private fun RememberingModeScreen(onBack: () -> Unit) {
                 RememberingPhase.SHOWING -> "Watch"
                 RememberingPhase.INPUT -> "Recall"
             },
-            title = shownNumber?.toString() ?: if (phase == RememberingPhase.INPUT) "Type the sequence" else "Press start",
-            supportingText = "Numbers flash one by one. Enter the full sequence without spaces."
+            // Only the idle phase may prompt for a start; while digits are showing the slot belongs
+            // to the digit, even at the moments when it has faded out completely.
+            title = when (phase) {
+                RememberingPhase.IDLE -> "Press start"
+                RememberingPhase.SHOWING -> shownNumber?.toString().orEmpty()
+                RememberingPhase.INPUT -> "Type the sequence"
+            },
+            supportingText = when (phase) {
+                RememberingPhase.IDLE ->
+                    "Five digits will appear one after another. Press start when you are ready."
+
+                RememberingPhase.SHOWING -> "Memorise the digits as they appear."
+                RememberingPhase.INPUT ->
+                    "Enter the five digits in the order they appeared, without spaces."
+            },
+            titleAlpha = { if (phase == RememberingPhase.SHOWING) digitAlpha.value else 1f }
         )
 
         if (phase == RememberingPhase.IDLE) {
@@ -572,13 +609,6 @@ private fun RememberingModeScreen(onBack: () -> Unit) {
             ) {
                 Text("Submit sequence")
             }
-        }
-
-        if (phase == RememberingPhase.SHOWING) {
-            Text(
-                text = "Memorise the digits as they appear.",
-                style = MaterialTheme.typography.bodyMedium
-            )
         }
 
         feedback?.let { FeedbackCard(feedback = it) }
@@ -761,9 +791,16 @@ private fun StatColumn(label: String, value: String) {
  * @param badge The small label above the main prompt.
  * @param title The main prompt text.
  * @param supportingText Secondary explanatory text.
+ * @param titleAlpha Opacity of the title, read during drawing so an animation does not recompose
+ *   the whole card on every frame.
  */
 @Composable
-private fun PromptCard(badge: String, title: String, supportingText: String) {
+private fun PromptCard(
+    badge: String,
+    title: String,
+    supportingText: String,
+    titleAlpha: () -> Float = { 1f }
+) {
     val palette = brainPalette
 
     Card(
@@ -787,7 +824,12 @@ private fun PromptCard(badge: String, title: String, supportingText: String) {
                 text = title,
                 fontSize = 36.sp,
                 lineHeight = 42.sp,
-                fontWeight = FontWeight.Bold
+                fontWeight = FontWeight.Bold,
+                // An empty title still reserves its line, so the card keeps a stable height while
+                // a digit is faded out.
+                modifier = Modifier
+                    .heightIn(min = 42.dp)
+                    .graphicsLayer { alpha = titleAlpha() }
             )
             Text(text = supportingText, style = MaterialTheme.typography.bodyLarge)
         }
